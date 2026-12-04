@@ -2,11 +2,29 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import nodemailer from 'nodemailer';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.resolve(__dirname, 'dist');
 const host = '0.0.0.0';
 const port = Number(process.env.PORT) || 3000;
+
+const DEFAULT_WHATSAPP_NUMBER = '529982685242';
+const DEFAULT_CONTACT_EMAIL = 'contacto@testidiomas.com.mx';
+const MAX_BODY_BYTES = 32 * 1024;
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const RATE_LIMIT_MAX = 5;
+
+const rateLimitStore = new Map();
+
+const specialtyLabels = {
+  'turismo-corto': 'Turismo Fundamental · Curso Corto (1 módulo)',
+  turismo: 'Hospitalidad y Turismo · Ruta Completa (6 módulos)',
+  negocios: 'Negocios y Administración (7 módulos)',
+  gastronomia: 'Gastronomía (6 módulos)',
+  medicina: 'Medicina y Salud (9 módulos)',
+  multiple: 'Más de una especialidad / Por definir'
+};
 
 const mimeTypes = {
   '.html': 'text/html; charset=utf-8',
@@ -26,6 +44,257 @@ const mimeTypes = {
   '.txt': 'text/plain; charset=utf-8',
   '.xml': 'application/xml; charset=utf-8'
 };
+
+function normalizeWhatsappNumber(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return DEFAULT_WHATSAPP_NUMBER;
+  if (digits.length === 10) return `52${digits}`;
+  if (digits.length >= 11 && digits.length <= 15) return digits;
+  return DEFAULT_WHATSAPP_NUMBER;
+}
+
+function getContactEmail() {
+  const raw = String(process.env.CONTACT_TO_EMAIL || '').trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw) ? raw : DEFAULT_CONTACT_EMAIL;
+}
+
+function getPublicConfig() {
+  return {
+    whatsappNumber: normalizeWhatsappNumber(process.env.WHATSAPP_NUMBER),
+    contactEmail: getContactEmail()
+  };
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+    ...extraHeaders
+  });
+  res.end(body);
+}
+
+function getClientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function isRateLimited(ip) {
+  const now = Date.now();
+  const entry = rateLimitStore.get(ip);
+
+  if (!entry || now > entry.resetAt) {
+    rateLimitStore.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return false;
+  }
+
+  entry.count += 1;
+  return entry.count > RATE_LIMIT_MAX;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let totalBytes = 0;
+    const chunks = [];
+
+    req.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        const err = new Error('PAYLOAD_TOO_LARGE');
+        err.statusCode = 413;
+        req.destroy(err);
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        const err = new Error('INVALID_JSON');
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+
+    req.on('error', reject);
+  });
+}
+
+function createSmtpTransporter() {
+  const smtpHost = String(process.env.SMTP_HOST || '').trim();
+  const smtpUser = String(process.env.SMTP_USER || '').trim();
+  const smtpPass = String(process.env.SMTP_PASS || '').trim();
+  const smtpPort = Number(process.env.SMTP_PORT) || 465;
+
+  const missing = [];
+  if (!smtpHost) missing.push('SMTP_HOST');
+  if (!smtpUser) missing.push('SMTP_USER');
+  if (!smtpPass) missing.push('SMTP_PASS');
+
+  if (missing.length > 0) {
+    return { transporter: null, missing };
+  }
+
+  const secureEnv = String(process.env.SMTP_SECURE || '').trim().toLowerCase();
+  const secure =
+    secureEnv === 'true' ? true : secureEnv === 'false' ? false : smtpPort === 465;
+
+  const transporter = nodemailer.createTransport({
+    host: smtpHost,
+    port: smtpPort,
+    secure,
+    auth: {
+      user: smtpUser,
+      pass: smtpPass
+    },
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000
+  });
+
+  return { transporter, smtpUser, missing: [] };
+}
+
+async function handleContactSubmit(req, res) {
+  const ip = getClientIp(req);
+  if (isRateLimited(ip)) {
+    sendJson(res, 429, {
+      ok: false,
+      error: 'Has enviado varias solicitudes recientes. Por favor intenta de nuevo en unos minutos.'
+    });
+    return;
+  }
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (err) {
+    if (err.statusCode === 413) {
+      sendJson(res, 413, { ok: false, error: 'La solicitud excede el tamaño permitido.' });
+      return;
+    }
+    sendJson(res, 400, { ok: false, error: 'Formato de datos inválido.' });
+    return;
+  }
+
+  // Honeypot antispam: responde éxito silencioso sin enviar correo
+  if (body && String(body.website || '').trim()) {
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  const organizacion = String(body?.organizacion || '').trim().slice(0, 200);
+  const giro = String(body?.giro || '').trim().slice(0, 200);
+  const contacto = String(body?.contacto || '').trim().slice(0, 200);
+  const participantes = Number.parseInt(String(body?.participantes || ''), 10);
+  const correo = String(body?.correo || '').trim().slice(0, 200);
+  const telefono = String(body?.telefono || '').trim().slice(0, 40);
+  const especialidadKey = String(body?.especialidad || '').trim().slice(0, 60);
+  const comentarios = String(body?.comentarios || '').trim().slice(0, 2000);
+  const privacidad = Boolean(body?.privacidad);
+
+  if (
+    !organizacion ||
+    !contacto ||
+    !Number.isFinite(participantes) ||
+    participantes < 1 ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(correo) ||
+    !telefono ||
+    !privacidad
+  ) {
+    sendJson(res, 400, {
+      ok: false,
+      error: 'Por favor complete todos los campos obligatorios con información válida.'
+    });
+    return;
+  }
+
+  const { transporter, smtpUser, missing } = createSmtpTransporter();
+  if (!transporter) {
+    console.error(`[contact] Configuración SMTP incompleta. Faltan variables: ${missing.join(', ')}`);
+    sendJson(res, 503, {
+      ok: false,
+      error: 'El servicio de correo aún no está configurado en el servidor.'
+    });
+    return;
+  }
+
+  const toEmail = getContactEmail();
+  const fromEmail = String(process.env.SMTP_FROM || '').trim() || `"TEST Idiomas Web" <${smtpUser}>`;
+  const especialidadLabel = specialtyLabels[especialidadKey] || especialidadKey || 'No especificada';
+  const subject = `Nueva solicitud de propuesta · ${organizacion} (${participantes} participantes)`;
+
+  const textBody = [
+    'Nueva solicitud desde la landing de TEST Idiomas',
+    '------------------------------------------------',
+    `Organización / Empresa: ${organizacion}`,
+    `Giro o sector: ${giro || 'No especificado'}`,
+    `Persona de contacto: ${contacto}`,
+    `Número de participantes: ${participantes}`,
+    `Correo electrónico: ${correo}`,
+    `Teléfono / WhatsApp: ${telefono}`,
+    `Especialidad de interés: ${especialidadLabel}`,
+    `Comentarios: ${comentarios || 'Sin comentarios adicionales'}`
+  ].join('\n');
+
+  const htmlBody = `
+    <div style="font-family: Arial, sans-serif; color: #1B2A2F; max-width: 600px; line-height: 1.5;">
+      <h2 style="color: #0B5C66; margin-bottom: 16px;">Nueva solicitud de propuesta · TEST Idiomas</h2>
+      <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+        <tr><td style="padding: 8px; border-bottom: 1px solid #EADFCF; font-weight: bold;">Organización / Empresa</td><td style="padding: 8px; border-bottom: 1px solid #EADFCF;">${escapeHtml(organizacion)}</td></tr>
+        <tr><td style="padding: 8px; border-bottom: 1px solid #EADFCF; font-weight: bold;">Giro o sector</td><td style="padding: 8px; border-bottom: 1px solid #EADFCF;">${escapeHtml(giro || 'No especificado')}</td></tr>
+        <tr><td style="padding: 8px; border-bottom: 1px solid #EADFCF; font-weight: bold;">Persona de contacto</td><td style="padding: 8px; border-bottom: 1px solid #EADFCF;">${escapeHtml(contacto)}</td></tr>
+        <tr><td style="padding: 8px; border-bottom: 1px solid #EADFCF; font-weight: bold;">Participantes</td><td style="padding: 8px; border-bottom: 1px solid #EADFCF;">${escapeHtml(participantes)}</td></tr>
+        <tr><td style="padding: 8px; border-bottom: 1px solid #EADFCF; font-weight: bold;">Correo electrónico</td><td style="padding: 8px; border-bottom: 1px solid #EADFCF;"><a href="mailto:${escapeHtml(correo)}">${escapeHtml(correo)}</a></td></tr>
+        <tr><td style="padding: 8px; border-bottom: 1px solid #EADFCF; font-weight: bold;">Teléfono / WhatsApp</td><td style="padding: 8px; border-bottom: 1px solid #EADFCF;">${escapeHtml(telefono)}</td></tr>
+        <tr><td style="padding: 8px; border-bottom: 1px solid #EADFCF; font-weight: bold;">Especialidad</td><td style="padding: 8px; border-bottom: 1px solid #EADFCF;">${escapeHtml(especialidadLabel)}</td></tr>
+        <tr><td style="padding: 8px; font-weight: bold; vertical-align: top;">Comentarios</td><td style="padding: 8px; white-space: pre-wrap;">${escapeHtml(comentarios || 'Sin comentarios adicionales')}</td></tr>
+      </table>
+    </div>
+  `;
+
+  try {
+    await transporter.sendMail({
+      from: fromEmail,
+      to: toEmail,
+      replyTo: correo,
+      subject,
+      text: textBody,
+      html: htmlBody
+    });
+
+    console.log(`[contact] Solicitud enviada a ${toEmail} (${organizacion})`);
+    sendJson(res, 200, { ok: true });
+  } catch (err) {
+    console.error('[contact] Error enviando correo SMTP:', {
+      code: err?.code,
+      responseCode: err?.responseCode,
+      message: err?.message
+    });
+    sendJson(res, 502, {
+      ok: false,
+      error: 'No se pudo enviar el correo en este momento. Intente nuevamente más tarde.'
+    });
+  }
+}
 
 function sendFile(res, filePath, method) {
   const ext = path.extname(filePath).toLowerCase();
@@ -65,18 +334,51 @@ function sendFile(res, filePath, method) {
 }
 
 const server = http.createServer((req, res) => {
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Method Not Allowed');
-    return;
-  }
-
   let pathname;
   try {
-    pathname = decodeURIComponent(new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`).pathname);
+    pathname = decodeURIComponent(
+      new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`).pathname
+    );
   } catch {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Bad Request');
+    return;
+  }
+
+  if (pathname === '/api/config') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+      return;
+    }
+    if (req.method === 'HEAD') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store'
+      });
+      res.end();
+      return;
+    }
+    sendJson(res, 200, getPublicConfig());
+    return;
+  }
+
+  if (pathname === '/api/contacto') {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+      return;
+    }
+    handleContactSubmit(req, res).catch((err) => {
+      console.error('[contact] Error inesperado:', err);
+      if (!res.headersSent) {
+        sendJson(res, 500, { ok: false, error: 'Error interno del servidor.' });
+      }
+    });
+    return;
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Method Not Allowed');
     return;
   }
 

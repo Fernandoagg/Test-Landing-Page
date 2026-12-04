@@ -1086,6 +1086,8 @@
         <div class="bg-white border border-borde rounded-card p-6 sm:p-8 shadow-[0_18px_40px_-28px_rgba(27,42,47,0.35)] reveal">
 
           <form id="proposal-form" novalidate class="space-y-5">
+            <!-- Campo trampa antispam (invisible para usuarios) -->
+            <input type="text" name="website" tabindex="-1" autocomplete="off" class="hidden" aria-hidden="true" />
 
             <!-- Organización y Giro -->
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1234,8 +1236,9 @@
             <li>
               <!-- Enlace directo de WhatsApp en el footer -->
               <a
+                data-whatsapp-link
                 class="inline-flex items-center gap-2 hover:text-sol transition-colors"
-                href="https://wa.me/525500000000?text=Hola%2C%20me%20gustar%C3%ADa%20solicitar%20informaci%C3%B3n%20sobre%20los%20cursos%20de%20ingl%C3%A9s%20para%20empresas"
+                href="https://wa.me/529982685242?text=Hola%2C%20me%20gustar%C3%ADa%20solicitar%20informaci%C3%B3n%20sobre%20los%20cursos%20de%20ingl%C3%A9s%20para%20empresas"
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -1245,7 +1248,14 @@
                 <span>WhatsApp: Atención y cotizaciones</span>
               </a>
             </li>
-            <li>Correo institucional: contacto@test-idiomas.com</li>
+            <li>
+              Correo institucional:
+              <a
+                data-contact-email
+                class="hover:text-sol underline underline-offset-2 transition-colors"
+                href="mailto:contacto@testidiomas.com.mx"
+              >contacto@testidiomas.com.mx</a>
+            </li>
             <li class="pt-2">
               <span class="underline">[Aviso de privacidad - Pendiente de confirmar URL con el cliente]</span>
             </li>
@@ -1277,7 +1287,8 @@
   <aside aria-label="Contacto directo por WhatsApp">
     <a
       id="whatsapp-float"
-      href="https://wa.me/525500000000?text=Hola%2C%20me%20gustar%C3%ADa%20solicitar%20informaci%C3%B3n%20sobre%20los%20cursos%20de%20ingl%C3%A9s%20para%20empresas"
+      data-whatsapp-link
+      href="https://wa.me/529982685242?text=Hola%2C%20me%20gustar%C3%ADa%20solicitar%20informaci%C3%B3n%20sobre%20los%20cursos%20de%20ingl%C3%A9s%20para%20empresas"
       target="_blank"
       rel="noopener noreferrer"
       class="whatsapp-float"

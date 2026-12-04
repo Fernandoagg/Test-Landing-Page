@@ -470,15 +470,103 @@ document.addEventListener("DOMContentLoaded", () => {
     counters.forEach((el) => counterObserver.observe(el));
   }
 
-  // 7. Validación del Formulario de Solicitud Institucional
-  // NOTA TÉCNICA: El envío real mediante servicio backend (PHP / API de correo)
-  // se conectará en el entorno de producción. Por regla del proyecto, no se simula
-  // un estado de éxito ficticio al cliente.
+  // 7. Configuración dinámica de contacto desde variables de entorno del servidor
+  // Permite actualizar WHATSAPP_NUMBER y CONTACT_TO_EMAIL desde el panel de GoDaddy sin recompilar.
+  let activeWhatsappNumber = "529982685242";
+  let activeContactEmail = "contacto@testidiomas.com.mx";
+
+  const applyContactConfig = ({ whatsappNumber, contactEmail }) => {
+    if (whatsappNumber && /^\d{10,15}$/.test(whatsappNumber)) {
+      activeWhatsappNumber = whatsappNumber;
+      document.querySelectorAll("[data-whatsapp-link]").forEach((link) => {
+        try {
+          const url = new URL(link.href);
+          url.pathname = `/${whatsappNumber}`;
+          link.href = url.toString();
+        } catch {
+          link.href = `https://wa.me/${whatsappNumber}`;
+        }
+      });
+    }
+
+    if (contactEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) {
+      activeContactEmail = contactEmail;
+      document.querySelectorAll("[data-contact-email]").forEach((link) => {
+        link.href = `mailto:${contactEmail}`;
+        link.textContent = contactEmail;
+      });
+    }
+  };
+
+  fetch("./api/config", { cache: "no-store" })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((cfg) => {
+      if (cfg && typeof cfg === "object") {
+        applyContactConfig(cfg);
+      }
+    })
+    .catch(() => {
+      // En modo estático o dev sin server.js se conservan los valores por defecto del HTML
+    });
+
+  // 8. Formulario de Solicitud Institucional (envío real vía POST /api/contacto)
   const form = document.getElementById("proposal-form");
   const formFeedback = document.getElementById("form-feedback");
 
+  const renderFormFeedback = ({ type, title, message, showFallback }) => {
+    if (!formFeedback) return;
+    formFeedback.classList.remove("hidden");
+    formFeedback.innerHTML = "";
+
+    const box = document.createElement("div");
+    box.className =
+      type === "success"
+        ? "p-4 rounded-btn bg-teal-claro border border-teal/20 text-tinta text-sm leading-relaxed"
+        : "p-4 rounded-btn bg-coral-suave border border-coral/30 text-tinta text-sm leading-relaxed";
+
+    const heading = document.createElement("p");
+    heading.className =
+      type === "success"
+        ? "font-semibold text-teal mb-1"
+        : "font-semibold text-coral-oscuro mb-1";
+    heading.textContent = title;
+
+    const body = document.createElement("p");
+    body.textContent = message;
+
+    box.append(heading, body);
+
+    if (showFallback) {
+      const fallback = document.createElement("p");
+      fallback.className = "mt-2 text-xs text-muted";
+      fallback.append("También puede escribirnos directamente a ");
+
+      const mailLink = document.createElement("a");
+      mailLink.href = `mailto:${activeContactEmail}`;
+      mailLink.className = "font-semibold text-teal underline";
+      mailLink.textContent = activeContactEmail;
+
+      fallback.append(mailLink, " o por ");
+
+      const waLink = document.createElement("a");
+      waLink.href = `https://wa.me/${activeWhatsappNumber}?text=${encodeURIComponent(
+        "Hola, me gustaría solicitar información sobre los cursos de inglés para empresas"
+      )}`;
+      waLink.target = "_blank";
+      waLink.rel = "noopener noreferrer";
+      waLink.className = "font-semibold text-teal underline";
+      waLink.textContent = "WhatsApp";
+
+      fallback.append(waLink, ".");
+      box.append(fallback);
+    }
+
+    formFeedback.append(box);
+    formFeedback.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+
   if (form) {
-    form.addEventListener("submit", (e) => {
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
 
       if (!form.checkValidity()) {
@@ -487,20 +575,75 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const submitBtn = form.querySelector("button[type='submit']");
+      const originalBtnText = submitBtn ? submitBtn.textContent : "";
+
       if (submitBtn) {
         submitBtn.disabled = true;
+        submitBtn.textContent = "Enviando solicitud...";
         submitBtn.classList.add("opacity-70", "cursor-not-allowed");
       }
 
-      if (formFeedback) {
-        formFeedback.classList.remove("hidden");
-        formFeedback.innerHTML = `
-          <div class="p-4 rounded-btn bg-teal-claro border border-teal/20 text-tinta text-sm leading-relaxed">
-            <p class="font-semibold text-teal mb-1">Información validada localmente</p>
-            <p>Los datos requeridos fueron completados correctamente. El endpoint de procesamiento y envío por correo quedará habilitado al vincular el servicio de producción (PHP / servidor de correo del cliente).</p>
-          </div>
-        `;
-        formFeedback.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      const formData = new FormData(form);
+      const payload = {
+        organizacion: String(formData.get("organizacion") || "").trim(),
+        giro: String(formData.get("giro") || "").trim(),
+        contacto: String(formData.get("contacto") || "").trim(),
+        participantes: String(formData.get("participantes") || "").trim(),
+        correo: String(formData.get("correo") || "").trim(),
+        telefono: String(formData.get("telefono") || "").trim(),
+        especialidad: String(formData.get("especialidad") || "").trim(),
+        comentarios: String(formData.get("comentarios") || "").trim(),
+        privacidad: formData.get("privacidad") === "on",
+        website: String(formData.get("website") || "").trim()
+      };
+
+      try {
+        const response = await fetch("./api/contacto", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+
+        let data = null;
+        try {
+          data = await response.json();
+        } catch {
+          data = null;
+        }
+
+        if (response.ok && data?.ok) {
+          renderFormFeedback({
+            type: "success",
+            title: "Solicitud enviada correctamente",
+            message:
+              "Gracias por contactarnos. Hemos recibido los datos de su organización y un asesor de TEST Idiomas se pondrá en contacto a la brevedad.",
+            showFallback: false
+          });
+          form.reset();
+        } else {
+          renderFormFeedback({
+            type: "error",
+            title: "No fue posible enviar la solicitud",
+            message:
+              data?.error ||
+              "Ocurrió un problema al procesar el envío. Por favor intente nuevamente en unos momentos.",
+            showFallback: true
+          });
+        }
+      } catch {
+        renderFormFeedback({
+          type: "error",
+          title: "Error de conexión",
+          message:
+            "No pudimos conectar con el servidor de correo. Verifique su conexión o intente nuevamente.",
+          showFallback: true
+        });
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = originalBtnText || "Enviar solicitud de propuesta";
+          submitBtn.classList.remove("opacity-70", "cursor-not-allowed");
+        }
       }
     });
   }
