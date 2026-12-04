@@ -473,7 +473,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // 7. Configuración dinámica de contacto desde variables de entorno del servidor
   // Permite actualizar WHATSAPP_NUMBER y CONTACT_TO_EMAIL desde el panel de GoDaddy sin recompilar.
   let activeWhatsappNumber = "529982685242";
-  let activeContactEmail = "contacto@testidiomas.com.mx";
+  let activeContactEmail = "contacto@testidiomas.com";
 
   const applyContactConfig = ({ whatsappNumber, contactEmail }) => {
     if (whatsappNumber && /^\d{10,15}$/.test(whatsappNumber)) {

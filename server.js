@@ -10,7 +10,7 @@ const host = '0.0.0.0';
 const port = Number(process.env.PORT) || 3000;
 
 const DEFAULT_WHATSAPP_NUMBER = '529982685242';
-const DEFAULT_CONTACT_EMAIL = 'contacto@testidiomas.com.mx';
+const DEFAULT_CONTACT_EMAIL = 'contacto@testidiomas.com';
 const MAX_BODY_BYTES = 32 * 1024;
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_MAX = 5;
