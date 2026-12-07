@@ -138,6 +138,66 @@ function readJsonBody(req) {
   });
 }
 
+const DEFAULT_GODADDY_EMAIL_GATEWAY = 'http://127.0.0.1:2525/api/email/send';
+
+async function sendViaGoDaddyGateway({ toEmail, replyTo, subject, textBody, htmlBody }) {
+  const gatewayUrl = String(
+    process.env.GODADDY_EMAIL_GATEWAY_URL || DEFAULT_GODADDY_EMAIL_GATEWAY
+  ).trim();
+  const emailFrom = String(process.env.EMAIL_FROM || '').trim();
+
+  const payload = {
+    to: [toEmail],
+    replyTo,
+    subject,
+    text: textBody,
+    html: htmlBody
+  };
+
+  if (emailFrom) {
+    payload.from = emailFrom;
+  }
+
+  let response;
+  try {
+    response = await fetch(gatewayUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000)
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      unreachable: true,
+      code: err?.cause?.code || err?.code,
+      message: err?.message || String(err)
+    };
+  }
+
+  const rawText = await response.text();
+  let parsed = null;
+  try {
+    parsed = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    parsed = null;
+  }
+
+  if (response.ok && parsed?.success !== false) {
+    return {
+      ok: true,
+      messageId: parsed?.messageId || null
+    };
+  }
+
+  return {
+    ok: false,
+    unreachable: false,
+    status: response.status,
+    body: parsed || rawText.slice(0, 500)
+  };
+}
+
 function createSmtpTransporter() {
   const smtpHost = String(process.env.SMTP_HOST || '').trim();
   const smtpUser = String(process.env.SMTP_USER || '').trim();
@@ -227,18 +287,7 @@ async function handleContactSubmit(req, res) {
     return;
   }
 
-  const { transporter, smtpUser, missing } = createSmtpTransporter();
-  if (!transporter) {
-    console.error(`[contact] Configuración SMTP incompleta. Faltan variables: ${missing.join(', ')}`);
-    sendJson(res, 503, {
-      ok: false,
-      error: 'El servicio de correo aún no está configurado en el servidor.'
-    });
-    return;
-  }
-
   const toEmail = getContactEmail();
-  const fromEmail = String(process.env.SMTP_FROM || '').trim() || `"TEST Idiomas Web" <${smtpUser}>`;
   const especialidadLabel = specialtyLabels[especialidadKey] || especialidadKey || 'No especificada';
   const subject = `Nueva solicitud de propuesta · ${organizacion} (${participantes} participantes)`;
 
@@ -271,6 +320,55 @@ async function handleContactSubmit(req, res) {
     </div>
   `;
 
+  const preferredTransport = String(process.env.EMAIL_TRANSPORT || '').trim().toLowerCase();
+
+  if (preferredTransport !== 'smtp') {
+    const gatewayResult = await sendViaGoDaddyGateway({
+      toEmail,
+      replyTo: correo,
+      subject,
+      textBody,
+      htmlBody
+    });
+
+    if (gatewayResult.ok) {
+      console.log(
+        `[contact] Solicitud enviada vía GoDaddy Email Gateway a ${toEmail} (${organizacion}) messageId=${gatewayResult.messageId || 'n/a'}`
+      );
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (!gatewayResult.unreachable) {
+      console.error('[contact] Error en GoDaddy Email Gateway:', {
+        status: gatewayResult.status,
+        body: gatewayResult.body
+      });
+      sendJson(res, 500, {
+        ok: false,
+        error: 'No se pudo enviar el correo en este momento. Intente nuevamente más tarde.'
+      });
+      return;
+    }
+
+    console.warn('[contact] GoDaddy Email Gateway no disponible localmente, intentando SMTP:', {
+      code: gatewayResult.code,
+      message: gatewayResult.message
+    });
+  }
+
+  const { transporter, smtpUser, missing } = createSmtpTransporter();
+  if (!transporter) {
+    console.error(`[contact] Servicio de correo no disponible. Faltan variables SMTP: ${missing.join(', ')}`);
+    sendJson(res, 503, {
+      ok: false,
+      error: 'El servicio de correo aún no está configurado en el servidor.'
+    });
+    return;
+  }
+
+  const fromEmail = String(process.env.SMTP_FROM || '').trim() || `"TEST Idiomas Web" <${smtpUser}>`;
+
   try {
     await transporter.sendMail({
       from: fromEmail,
@@ -281,7 +379,7 @@ async function handleContactSubmit(req, res) {
       html: htmlBody
     });
 
-    console.log(`[contact] Solicitud enviada a ${toEmail} (${organizacion})`);
+    console.log(`[contact] Solicitud enviada vía SMTP a ${toEmail} (${organizacion})`);
     sendJson(res, 200, { ok: true });
   } catch (err) {
     console.error('[contact] Error enviando correo SMTP:', {
@@ -289,7 +387,7 @@ async function handleContactSubmit(req, res) {
       responseCode: err?.responseCode,
       message: err?.message
     });
-    sendJson(res, 502, {
+    sendJson(res, 500, {
       ok: false,
       error: 'No se pudo enviar el correo en este momento. Intente nuevamente más tarde.'
     });
